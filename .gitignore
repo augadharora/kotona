@@ -1,0 +1,12 @@
+# credentials - never commit
+secrets.yaml
+*.env
+# private notes (addresses, device ids, security to-dos)
+PROJECT_HANDOFF*.md
+# noise
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+.claude/settings.local.json
+_disabled/

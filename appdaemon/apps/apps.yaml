@@ -1,0 +1,58 @@
+appletv_color_sync:
+  module: appletv_colors
+  class: AppleTVColorSync
+  ha_token: !secret ha_token
+  govee_api_key: !secret govee_api_key
+  govee_sku: "H6076"
+  govee_device: !secret govee_device
+  segment_count: 15
+  band_count: 5
+  reverse_segments: false
+  matter_entity: light.ikea_bulb
+  govee_lan_entity: light.govee_floor_lamp
+  max_calls_per_min: 60
+  tick_seconds: 2.0
+  bands_per_tick: 1
+  settle_seconds: 2.0
+  max_segments_per_request: 7
+  scene_refresh_seconds: 120
+  scenes:
+    Natural:
+      matter: {rgb: [255, 182, 193], brightness_day: 55, brightness_night: 30}
+      govee: {effect: "calming lamp reverse", brightness_day: 55, brightness_night: 30}
+    Warm:
+      matter: {rgb: [255, 191, 128], brightness: 100}
+      govee: {kelvin: 2400, brightness: 20}
+    "Off":
+      "off": true
+
+hearth:
+  module: hearth
+  class: Hearth
+  mode_entity: input_select.light_mode
+  active_modes: [Warm]
+  idle_action: "off"
+  style: fireplace
+  bulbs:
+    mushroom:
+      entity: light.studio_mushroom_lamp
+      palette: [sunset_amber, peach]
+      brightness_day: 35
+      brightness_night: 35
+      brightness_wobble: 6
+    globe:
+      entity: light.studio_globe_lamp
+      palette: [tangerine, deep_amber]
+      brightness_day: 30
+      brightness_night: 30
+      brightness_wobble: 6
+  palette:
+    sunset_amber: [38, 85]
+    peach:        [24, 60]
+    tangerine:    [20, 90]
+    deep_amber:   [18, 75]
+  step_seconds: [8, 16]
+  hue_jitter: 1
+  sat_jitter: 3
+  min_brightness: 5
+  flare_chance: 0
