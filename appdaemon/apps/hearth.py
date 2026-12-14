@@ -31,7 +31,19 @@ degrees, so the two don't move in lockstep within a lamp either.
 `mode_brightness_offset: {Afterglow: -8}` makes a mode dimmer (or brighter)
 by that many points, centre and floor together.
 
-`off_entities: [light.x]` switches those lights off when an active mode starts.
+`off_entities: [light.x]` switches those lights off when an active mode starts,
+and again whenever something turns them back on while the mode is active.
+
+A bulb's `modes:` block overrides its settings in one mode:
+    modes:
+      Afterglow:
+        palette: [teal, deep_blue, lavender, sage]
+        palette_order: cycle      # walk the list in order and loop
+        brightness: 30            # centre, ignores the sun and mode offsets
+        brightness_wobble: 5      # 25-35
+        colour_space: xy          # optional, per mode
+Other active modes use the bulb's normal settings. `palette_order: cycle`
+also works at bulb level.
 
 Bulbs may override brightness_day, brightness_night, brightness_wobble and
 step_seconds individually.
@@ -146,9 +158,26 @@ class Hearth(hass.Hass):
             if "step_seconds" in spec:
                 s_lo, s_hi = spec["step_seconds"]
                 cfg["step_seconds"] = (float(s_lo), float(s_hi))
+            # Per-mode settings. `palette_by_mode` is the older, colour-only form.
+            modes = {}
+            for mode, plist in (spec.get("palette_by_mode") or {}).items():
+                modes.setdefault(str(mode), {})["palette"] = plist
+            for mode, ms in (spec.get("modes") or {}).items():
+                modes.setdefault(str(mode), {}).update(ms or {})
+            for mode, ms in modes.items():
+                if "palette" in ms:
+                    ok = [p for p in ms["palette"] if p in self.palette]
+                    if ok:
+                        ms["palette"] = ok
+                    else:
+                        self.log(f"Bulb '{name}' palette for {mode} has no "
+                                 f"valid entries - using its normal palette",
+                                 level="ERROR")
+                        del ms["palette"]
             self.bulbs[name] = {"entity": spec["entity"], "palette": names,
-                                "cfg": cfg, "last": None, "lit": False,
-                                "sent": None}
+                                "order": str(spec.get("palette_order", "random")),
+                                "modes": modes, "cfg": cfg, "last": None,
+                                "lit": False, "sent": None, "idx": 0}
 
         self.hue_jitter = float(a.get("hue_jitter", 2))
         self.sat_jitter = float(a.get("sat_jitter", 4))
@@ -186,6 +215,8 @@ class Hearth(hass.Hass):
         self._gen = 0
 
         self.listen_state(self._on_mode, self.mode_entity)
+        for entity in self.off_entities:
+            self.listen_state(self._on_off_entity, entity, new="on")
         self.log(f">>> Hearth up: {list(self.bulbs)} | style={self.style} | "
                  f"palette={list(self.palette)} | active in {self.active_modes} "
                  f"| mode={self._mode()}")
@@ -221,6 +252,15 @@ class Hearth(hass.Hass):
             self.log(f"Mode {old} -> {new}")
             self._apply()
 
+    def _on_off_entity(self, entity, attribute, old, new, kwargs):
+        """Something switched on a light that must stay off in this mode -
+        usually the main app re-applying its scene a moment after we did.
+        Switch it off again once the other write has landed."""
+        if self._active():
+            self.log(f"Hearth: {entity} came on in {self._mode()} - switching off")
+            self.run_in(lambda _k: self._call(entity, "turn_off", entity_id=entity),
+                        0.5)
+
     def _apply(self):
         self._gen += 1
         gen = self._gen
@@ -230,6 +270,7 @@ class Hearth(hass.Hass):
             for name in self.bulbs:
                 self.bulbs[name]["lit"] = False
                 self.bulbs[name]["sent"] = None
+                self.bulbs[name]["idx"] = 0
                 # Random start offset so the bulbs are out of step from the
                 # very first fade.
                 self.run_in(self._step, random.uniform(0.5, 4.0),
@@ -252,7 +293,30 @@ class Hearth(hass.Hass):
     def _mode_offset(self):
         return self.mode_offsets.get(self._mode(), 0.0)
 
+    def _cfg(self, b):
+        """This bulb's settings for the current mode."""
+        cfg = dict(b["cfg"])
+        cfg.update(palette=b["palette"], order=b["order"],
+                   colour_space=self.colour_space, min_brightness=None,
+                   fixed=None)
+        ms = b["modes"].get(self._mode(), {})
+        if "palette" in ms:
+            cfg["palette"] = ms["palette"]
+        if "palette_order" in ms:
+            cfg["order"] = str(ms["palette_order"])
+        if "colour_space" in ms:
+            cfg["colour_space"] = str(ms["colour_space"])
+        if "brightness" in ms:
+            cfg["fixed"] = float(ms["brightness"])
+        if "brightness_wobble" in ms:
+            cfg["brightness_wobble"] = float(ms["brightness_wobble"])
+        if "min_brightness" in ms:
+            cfg["min_brightness"] = float(ms["min_brightness"])
+        return cfg
+
     def _base_brightness(self, cfg):
+        if cfg.get("fixed") is not None:
+            return cfg["fixed"]          # explicit per-mode centre
         f = self._sun_factor()
         day, night = cfg["brightness_day"], cfg["brightness_night"]
         return day + (night - day) * f + self._mode_offset()
@@ -264,12 +328,17 @@ class Hearth(hass.Hass):
         sat = 0.5 + 0.5 * math.sin(theta - math.radians(self.sat_lag))
         return bri, sat
 
-    def _pick_colour(self, b, sat_level=None):
+    def _pick_colour(self, b, cfg, sat_level=None):
         """Returns (name, service data for the colour, description, boost)."""
-        choices = b["palette"]
-        if len(choices) > 1 and b["last"] in choices:
-            choices = [c for c in choices if c != b["last"]]
-        name = random.choice(choices)
+        choices = cfg["palette"]
+        if cfg["order"] == "cycle":
+            # Walk the palette in the order written, then wrap around.
+            name = choices[b["idx"] % len(choices)]
+            b["idx"] += 1
+        else:
+            if len(choices) > 1 and b["last"] in choices:
+                choices = [c for c in choices if c != b["last"]]
+            name = random.choice(choices)
         b["last"] = name
         entry = self.palette[name]
 
@@ -298,14 +367,20 @@ class Hearth(hass.Hass):
         else:
             sat = round(max(0.0, min(100.0, sat + random.uniform(
                 -self.sat_jitter, self.sat_jitter))), 1)
-        if self.colour_space == "xy":
+        if cfg["colour_space"] == "xy":
             x, y = hs_to_xy(hue, sat)
             return (name, {"xy_color": [x, y]},
                     f"hs({hue},{sat}) xy({x},{y})", entry["boost"])
         return name, {"hs_color": [hue, sat]}, f"hs({hue},{sat})", entry["boost"]
 
-    def _clamp(self, bri):
-        floor = max(1, self.min_bri + self._mode_offset())
+    def _clamp(self, bri, cfg):
+        if cfg.get("min_brightness") is not None:
+            floor = cfg["min_brightness"]
+        elif cfg.get("fixed") is not None:
+            floor = cfg["fixed"] - cfg["brightness_wobble"]
+        else:
+            floor = self.min_bri + self._mode_offset()
+        floor = max(1, floor)
         return int(round(max(floor, min(100, bri))))
 
     # ------------------------------------------------------------------
@@ -314,7 +389,7 @@ class Hearth(hass.Hass):
         if gen != self._gen or not self._active():
             return
         b = self.bulbs[name]
-        cfg = b["cfg"]
+        cfg = self._cfg(b)
         base = self._base_brightness(cfg)
         wobble = cfg["brightness_wobble"]
 
@@ -338,8 +413,8 @@ class Hearth(hass.Hass):
 
         if duration is not None:
             colour, data, desc, boost = self._pick_colour(
-                b, None if level is None else sat_level)
-            bri = self._clamp(bri + boost)
+                b, cfg, None if level is None else sat_level)
+            bri = self._clamp(bri + boost, cfg)
             if data == b.get("sent"):
                 # Same colour as last time: send brightness only. Re-sending
                 # an unchanged colour is pointless and is what makes these
