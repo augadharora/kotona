@@ -19,7 +19,10 @@ appletv_color_sync:
   scenes:
     Warm:
       matter: {brightness: 0}
-      govee: {rgb: [255, 110, 20], brightness: 20}
+      govee: {kelvin: 2400, brightness: 20}
+    Afterglow:
+      matter: {brightness: 0}
+      govee: {rgb: [255, 110, 20], brightness: 15}
     "Off":
       "off": true
 
@@ -27,7 +30,8 @@ hearth:
   module: hearth
   class: Hearth
   mode_entity: input_select.light_mode
-  active_modes: [Warm]
+  active_modes: [Warm, Afterglow]
+  mode_brightness_offset: {Afterglow: -8}
   idle_action: "off"
   style: complement
   colour_space: hs

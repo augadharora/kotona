@@ -28,6 +28,9 @@ phases 0 and 150 one lamp brightens and grows more vivid while the other
 fades - related but never identical. Vibrancy trails brightness by `sat_lag`
 degrees, so the two don't move in lockstep within a lamp either.
 
+`mode_brightness_offset: {Afterglow: -8}` makes a mode dimmer (or brighter)
+by that many points, centre and floor together.
+
 `off_entities: [light.x]` switches those lights off when an active mode starts.
 
 Bulbs may override brightness_day, brightness_night, brightness_wobble and
@@ -157,6 +160,11 @@ class Hearth(hass.Hass):
         # Lights to switch off whenever an active mode starts (e.g. a lamp
         # this app doesn't own but that shouldn't be lit in this mode).
         self.off_entities = list(a.get("off_entities", []) or [])
+        # Per-mode brightness shift in percentage points, e.g. {Afterglow: -8}.
+        # Shifts the centre and the floor together, so a dimmer mode keeps
+        # the same gentle range, just lower.
+        self.mode_offsets = {str(k): float(v) for k, v in
+                             (a.get("mode_brightness_offset") or {}).items()}
 
         # Complement: both lamps follow one slow shared wave, each at its own
         # phase, so one rises while the other falls - related, never identical.
@@ -241,10 +249,13 @@ class Hearth(hass.Hass):
         span = self.elevation_day - self.elevation_night
         return max(0.0, min(1.0, (self.elevation_day - elev) / span))
 
+    def _mode_offset(self):
+        return self.mode_offsets.get(self._mode(), 0.0)
+
     def _base_brightness(self, cfg):
         f = self._sun_factor()
         day, night = cfg["brightness_day"], cfg["brightness_night"]
-        return day + (night - day) * f
+        return day + (night - day) * f + self._mode_offset()
 
     def _wave(self, phase_deg, at):
         """Shared slow wave: (brightness level, vibrancy level), each 0..1."""
@@ -294,7 +305,8 @@ class Hearth(hass.Hass):
         return name, {"hs_color": [hue, sat]}, f"hs({hue},{sat})", entry["boost"]
 
     def _clamp(self, bri):
-        return int(round(max(self.min_bri, min(100, bri))))
+        floor = max(1, self.min_bri + self._mode_offset())
+        return int(round(max(floor, min(100, bri))))
 
     # ------------------------------------------------------------------
     def _step(self, kwargs):

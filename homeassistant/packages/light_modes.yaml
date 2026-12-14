@@ -5,6 +5,7 @@ input_select:
     options:
       - Music
       - Warm
+      - Afterglow
       - "Off"
 
 input_boolean:
@@ -55,6 +56,16 @@ script:
       - service: input_select.select_option
         target: {entity_id: input_select.light_mode}
         data: {option: Warm}
+
+  set_mode_afterglow:
+    alias: Afterglow
+    icon: mdi:fire
+    sequence:
+      - service: input_boolean.turn_on
+        target: {entity_id: input_boolean.light_mode_manual_hold}
+      - service: input_select.select_option
+        target: {entity_id: input_select.light_mode}
+        data: {option: Afterglow}
 
   set_mode_off:
     alias: Lights Off
