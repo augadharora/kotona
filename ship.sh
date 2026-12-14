@@ -3,13 +3,29 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-AD="${AD:-/Volumes/addon_configs/a0d7b954_appdaemon/apps}"
-HA="${HA:-/Volumes/config/packages}"
+# Where Home Assistant's Samba shares are mounted: macOS first, then the
+# Windows drive letters Z: (addon_configs) and Y: (config) as seen by Git Bash.
+pick() { for d in "$@"; do [ -d "$d" ] && { echo "$d"; return; }; done; echo "$1"; }
+AD="${AD:-$(pick /Volumes/addon_configs/a0d7b954_appdaemon/apps /z/a0d7b954_appdaemon/apps)}"
+HA="${HA:-$(pick /Volumes/config/packages /y/packages)}"
+
+# Find a Python that actually runs. On Windows, "python3" can be a Microsoft
+# Store stub that only prints an install hint, so test each candidate.
+PY=""
+for c in python3 python py; do
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c "import sys" >/dev/null 2>&1; then
+    PY="$c"; break
+  fi
+done
 
 # 1. syntax check
-for f in appdaemon/apps/*.py; do
-  python3 -m py_compile "$f" || { echo "Syntax error in $f - nothing shipped." >&2; exit 1; }
-done
+if [ -z "$PY" ]; then
+  echo "Python not found - skipping the syntax check." >&2
+else
+  for f in appdaemon/apps/*.py; do
+    "$PY" -m py_compile "$f" || { echo "Syntax error in $f - nothing shipped." >&2; exit 1; }
+  done
+fi
 
 # 2. stage, then refuse anything that looks like a credential
 git add -A
