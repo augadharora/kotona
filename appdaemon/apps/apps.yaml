@@ -18,10 +18,8 @@ appletv_color_sync:
   scene_refresh_seconds: 0
   scenes:
     Warm:
-      matter: {brightness: 0}
       govee: {kelvin: 2400, brightness: 20}
     Afterglow:
-      matter: {brightness: 0}
       govee: {rgb: [255, 110, 20], brightness: 20}
     "Off":
       "off": true
