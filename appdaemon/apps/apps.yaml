@@ -21,8 +21,8 @@ appletv_color_sync:
       matter: {rgb: [255, 182, 193], brightness_day: 55, brightness_night: 30}
       govee: {effect: "calming lamp reverse", brightness_day: 55, brightness_night: 30}
     Warm:
-      matter: {rgb: [255, 191, 128], brightness: 100}
-      govee: {kelvin: 2400, brightness: 20}
+      matter: {brightness: 0}
+      govee: {rgb: [255, 110, 20], brightness: 20}
     "Off":
       "off": true
 
@@ -32,27 +32,26 @@ hearth:
   mode_entity: input_select.light_mode
   active_modes: [Warm]
   idle_action: "off"
-  style: fireplace
+  style: complement
+  colour_space: hs
+  off_entities: [light.ikea_bulb]
   bulbs:
     mushroom:
       entity: light.studio_mushroom_lamp
-      palette: [sunset_amber, peach]
-      brightness_day: 35
-      brightness_night: 35
-      brightness_wobble: 6
+      palette: [mushroom_pastel]
+      phase: 0
     globe:
       entity: light.studio_globe_lamp
-      palette: [tangerine, deep_amber]
-      brightness_day: 30
-      brightness_night: 30
-      brightness_wobble: 6
+      palette: [globe_pastel]
+      phase: 150
   palette:
-    sunset_amber: [38, 85]
-    peach:        [24, 60]
-    tangerine:    [20, 90]
-    deep_amber:   [18, 75]
-  step_seconds: [8, 16]
-  hue_jitter: 1
-  sat_jitter: 3
-  min_brightness: 5
-  flare_chance: 0
+    globe_pastel:    {hs: [12.8, 66.9], sat_up: 12}
+    mushroom_pastel: {hs: [26.9, 71.7], sat_up: 12}
+  brightness_day: 50
+  brightness_night: 50
+  brightness_wobble: 10
+  min_brightness: 40
+  step_seconds: [32, 38]
+  cycle_seconds: 240
+  sat_lag: 45
+  hue_jitter: 0

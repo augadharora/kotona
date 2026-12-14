@@ -9,11 +9,26 @@ palette (plus a little random jitter), a random duration, and sends ONE
 light.turn_on with transition=duration. The bulb fades by itself. Bulbs have
 independent random timing, so they never fall into step with each other.
 
-Palette entries take either form:
+Palette entries take any of these forms:
     honey: [27, 72]                         # [hue 0-360, saturation 0-100]
     warm_white: {kelvin: 2700, boost: 15}   # real white LEDs, +15 points brighter
+    pastel: {xy: [0.4512, 0.4021]}          # exact xy_color read from a bulb
+    pastel: {hs: [12.8, 66.9], sat_up: 8}   # never paler than 66.9, up to 8 more vivid
 `boost` (optional, either form) adds percentage points of brightness whenever
 that colour is shown.
+
+`colour_space: hs` sends hue/saturation instead of xy. Use it for colours
+copied from a bulb's hs_color attribute: it reproduces exactly what the bulb
+showed when set from the HA UI. When a bulb's colour doesn't change between
+steps, only brightness is sent, so hs is flicker-free there.
+
+`style: complement` drives every bulb from one slow shared wave
+(`cycle_seconds` long). Each bulb sets its own `phase` in degrees, so with
+phases 0 and 150 one lamp brightens and grows more vivid while the other
+fades - related but never identical. Vibrancy trails brightness by `sat_lag`
+degrees, so the two don't move in lockstep within a lamp either.
+
+`off_entities: [light.x]` switches those lights off when an active mode starts.
 
 Bulbs may override brightness_day, brightness_night, brightness_wobble and
 step_seconds individually.
@@ -53,18 +68,26 @@ hearth:
 """
 
 import colorsys
+import math
 import random
+import time
 
 import appdaemon.plugins.hass.hassapi as hass
 
 
 def hs_to_xy(hue, sat):
-    """[hue 0-360, sat 0-100] -> CIE 1931 xy, via sRGB at full value.
+    """[hue 0-360, sat 0-100] -> CIE 1931 xy, exactly as Home Assistant does it.
 
     The KAJPLATS bulbs fade smoothly when sent xy_color, but flash and
     flicker for the first second of a fade sent as hs_color (measured
     10 Dec 2026). Palettes stay in hue/saturation because that's how
     people pick colours; only the wire format changes.
+
+    The matrix must be Home Assistant's wide-gamut one (color_RGB_to_xy),
+    not standard sRGB. With sRGB, pastel colours landed near the white
+    point and the bulbs showed plain white (14 Dec 2026). With HA's
+    matrix, a value read from a bulb's hs_color attribute renders the
+    same colour it showed when set from the HA UI.
     """
     r, g, b = colorsys.hsv_to_rgb(hue / 360.0, sat / 100.0, 1.0)
 
@@ -72,9 +95,9 @@ def hs_to_xy(hue, sat):
         return ((c + 0.055) / 1.055) ** 2.4 if c > 0.04045 else c / 12.92
 
     r, g, b = lin(r), lin(g), lin(b)
-    X = r * 0.4124 + g * 0.3576 + b * 0.1805
-    Y = r * 0.2126 + g * 0.7152 + b * 0.0722
-    Z = r * 0.0193 + g * 0.1192 + b * 0.9505
+    X = r * 0.664511 + g * 0.154324 + b * 0.162028
+    Y = r * 0.283881 + g * 0.668433 + b * 0.047685
+    Z = r * 0.000088 + g * 0.072310 + b * 0.986039
     total = X + Y + Z
     if total <= 0:
         return 0.3127, 0.3290          # D65 white
@@ -116,11 +139,13 @@ class Hearth(hass.Hass):
             for key in ("brightness_day", "brightness_night", "brightness_wobble"):
                 if key in spec:
                     cfg[key] = float(spec[key])
+            cfg["phase"] = float(spec.get("phase", 0))
             if "step_seconds" in spec:
                 s_lo, s_hi = spec["step_seconds"]
                 cfg["step_seconds"] = (float(s_lo), float(s_hi))
             self.bulbs[name] = {"entity": spec["entity"], "palette": names,
-                                "cfg": cfg, "last": None, "lit": False}
+                                "cfg": cfg, "last": None, "lit": False,
+                                "sent": None}
 
         self.hue_jitter = float(a.get("hue_jitter", 2))
         self.sat_jitter = float(a.get("sat_jitter", 4))
@@ -129,6 +154,14 @@ class Hearth(hass.Hass):
         self.flare_chance = float(a.get("flare_chance", 0.2))
         # "xy" (default) or "hs" - how colours are sent to the bulbs.
         self.colour_space = str(a.get("colour_space", "xy"))
+        # Lights to switch off whenever an active mode starts (e.g. a lamp
+        # this app doesn't own but that shouldn't be lit in this mode).
+        self.off_entities = list(a.get("off_entities", []) or [])
+
+        # Complement: both lamps follow one slow shared wave, each at its own
+        # phase, so one rises while the other falls - related, never identical.
+        self.cycle_seconds = float(a.get("cycle_seconds", 240))
+        self.sat_lag = float(a.get("sat_lag", 45))   # degrees vibrancy trails brightness
 
         # Firefly: dim resting glow, occasional slow swell.
         self.swell_chance = float(a.get("swell_chance", 0.35))
@@ -156,9 +189,13 @@ class Hearth(hass.Hass):
                 boost = float(v.get("boost", 0))
                 if "kelvin" in v:
                     return {"kelvin": float(v["kelvin"]), "boost": boost}
+                if "xy" in v:
+                    x, y = v["xy"]
+                    return {"xy": (float(x), float(y)), "boost": boost}
                 hs = v["hs"]
-                return {"hs": (float(hs[0]), float(hs[1])), "boost": boost}
-            return {"hs": (float(v[0]), float(v[1])), "boost": 0.0}
+                return {"hs": (float(hs[0]), float(hs[1])), "boost": boost,
+                        "sat_up": float(v.get("sat_up", 0))}
+            return {"hs": (float(v[0]), float(v[1])), "boost": 0.0, "sat_up": 0.0}
         except Exception as e:
             self.log(f"Palette entry '{name}' unreadable ({v!r}): {e!r}",
                      level="ERROR")
@@ -180,8 +217,11 @@ class Hearth(hass.Hass):
         self._gen += 1
         gen = self._gen
         if self._active():
+            for entity in self.off_entities:
+                self._call(entity, "turn_off", entity_id=entity, transition=3)
             for name in self.bulbs:
                 self.bulbs[name]["lit"] = False
+                self.bulbs[name]["sent"] = None
                 # Random start offset so the bulbs are out of step from the
                 # very first fade.
                 self.run_in(self._step, random.uniform(0.5, 4.0),
@@ -206,7 +246,14 @@ class Hearth(hass.Hass):
         day, night = cfg["brightness_day"], cfg["brightness_night"]
         return day + (night - day) * f
 
-    def _pick_colour(self, b):
+    def _wave(self, phase_deg, at):
+        """Shared slow wave: (brightness level, vibrancy level), each 0..1."""
+        theta = 2 * math.pi * at / self.cycle_seconds + math.radians(phase_deg)
+        bri = 0.5 + 0.5 * math.sin(theta)
+        sat = 0.5 + 0.5 * math.sin(theta - math.radians(self.sat_lag))
+        return bri, sat
+
+    def _pick_colour(self, b, sat_level=None):
         """Returns (name, service data for the colour, description, boost)."""
         choices = b["palette"]
         if len(choices) > 1 and b["last"] in choices:
@@ -221,11 +268,25 @@ class Hearth(hass.Hass):
             k = int(round(max(2200, min(6500, k))))
             return name, {"color_temp_kelvin": k}, f"{k}K", entry["boost"]
 
+        if "xy" in entry:
+            # Exact colour read from the bulb's xy_color attribute - sent
+            # unchanged, no conversion and no jitter.
+            x, y = entry["xy"]
+            return name, {"xy_color": [x, y]}, f"xy({x},{y})", entry["boost"]
+
         hue, sat = entry["hs"]
         hue = round((hue + random.uniform(-self.hue_jitter,
                                           self.hue_jitter)) % 360, 1)
-        sat = round(max(0.0, min(100.0, sat + random.uniform(
-            -self.sat_jitter, self.sat_jitter))), 1)
+        if entry.get("sat_up") and sat_level is not None:
+            # Complement style: vibrancy follows the shared wave.
+            sat = round(min(100.0, sat + entry["sat_up"] * sat_level), 1)
+        elif entry.get("sat_up"):
+            # One-sided: the palette value is the palest the colour may be;
+            # each step lands somewhere up to sat_up points more vivid.
+            sat = round(min(100.0, sat + random.uniform(0, entry["sat_up"])), 1)
+        else:
+            sat = round(max(0.0, min(100.0, sat + random.uniform(
+                -self.sat_jitter, self.sat_jitter))), 1)
         if self.colour_space == "xy":
             x, y = hs_to_xy(hue, sat)
             return (name, {"xy_color": [x, y]},
@@ -245,8 +306,14 @@ class Hearth(hass.Hass):
         base = self._base_brightness(cfg)
         wobble = cfg["brightness_wobble"]
 
+        level = None
         if self.style == "firefly":
             duration, bri, next_in = self._firefly(b, base, wobble)
+        elif self.style == "complement":
+            duration = random.uniform(*cfg["step_seconds"])
+            level, sat_level = self._wave(cfg["phase"], time.time() + duration)
+            bri = base + wobble * (2 * level - 1)
+            next_in = duration
         else:
             duration = random.uniform(*cfg["step_seconds"])
             bri = base + random.uniform(-wobble, wobble)
@@ -258,10 +325,20 @@ class Hearth(hass.Hass):
             duration, next_in = 3.0, 3.0     # gentle fade-in on mode entry
 
         if duration is not None:
-            colour, data, desc, boost = self._pick_colour(b)
+            colour, data, desc, boost = self._pick_colour(
+                b, None if level is None else sat_level)
             bri = self._clamp(bri + boost)
-            self.log(f"Hearth: {name} -> {colour} {desc} "
-                     f"{bri}% over {duration:.0f}s")
+            if data == b.get("sent"):
+                # Same colour as last time: send brightness only. Re-sending
+                # an unchanged colour is pointless and is what makes these
+                # bulbs flicker at the start of a fade.
+                self.log(f"Hearth: {name} -> {bri}% over {duration:.0f}s "
+                         f"(holding {colour})")
+                data = {}
+            else:
+                self.log(f"Hearth: {name} -> {colour} {desc} "
+                         f"{bri}% over {duration:.0f}s")
+                b["sent"] = dict(data)
             self._call(name, "turn_on", entity_id=b["entity"],
                        brightness_pct=bri, transition=round(duration, 1),
                        **data)
