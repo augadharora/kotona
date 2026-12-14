@@ -15,11 +15,8 @@ appletv_color_sync:
   bands_per_tick: 1
   settle_seconds: 2.0
   max_segments_per_request: 7
-  scene_refresh_seconds: 120
+  scene_refresh_seconds: 0
   scenes:
-    Natural:
-      matter: {rgb: [255, 182, 193], brightness_day: 55, brightness_night: 30}
-      govee: {effect: "calming lamp reverse", brightness_day: 55, brightness_night: 30}
     Warm:
       matter: {brightness: 0}
       govee: {rgb: [255, 110, 20], brightness: 20}

@@ -4,7 +4,6 @@ input_select:
     icon: mdi:lightbulb-group
     options:
       - Music
-      - Natural
       - Warm
       - "Off"
 
@@ -48,14 +47,6 @@ script:
       - service: input_select.select_option
         target: {entity_id: input_select.light_mode}
         data: {option: Music}
-
-  set_mode_natural:
-    alias: Natural Lights
-    icon: mdi:flower
-    sequence:
-      - service: input_select.select_option
-        target: {entity_id: input_select.light_mode}
-        data: {option: Natural}
 
   set_mode_warm:
     alias: Warm Lights
