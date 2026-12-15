@@ -10,6 +10,9 @@ appletv_color_sync:
   reverse_segments: false
   matter_entity: light.ikea_bulb
   govee_lan_entity: light.govee_floor_lamp
+  mushroom_entity: light.studio_mushroom_lamp
+  globe_entity: light.studio_globe_lamp
+  govee_gradient: false
   max_calls_per_min: 60
   tick_seconds: 2.0
   bands_per_tick: 1
@@ -30,6 +33,7 @@ hearth:
   mode_entity: input_select.light_mode
   active_modes: [Warm, Afterglow]
   idle_action: "off"
+  hands_off_modes: [Music]
   style: complement
   colour_space: hs
   off_entities: [light.ikea_bulb]

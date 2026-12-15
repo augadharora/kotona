@@ -1,38 +1,37 @@
 """
 appletv_colors.py
 
-Apple TV album art -> Matter lamp + Govee H6076 banded gradient.
+Apple TV album art -> the whole room: Govee floor lamp + mushroom and globe
+bulbs (Music mode), plus the declarative scenes for every other mode.
 
-COLOUR SELECTION
+COLOUR SELECTION (Music mode, Dec 2026 rework - issue #1)
 ----------------
-colorgram palette extraction, scored additively (Android Palette / Vibrant.js
-style):
-    weight_saturation * (1 - |s - target_saturation|)
-  + weight_value      * (1 - |v - target_value|)
-  + weight_population * (proportion / max_proportion)
-Population is deliberately the WEAKEST term - a multiplicative score with
-proportion as a first-class factor let large dull regions beat small vivid
-ones, which is why muted browns kept winning. The top-scoring colour is the
-primary. A secondary is accepted only if it clears three independent gates:
-perceptual distance (Oklab), hue-wheel separation, and score ratio relative to
-the primary. Every candidate and its failing gate is logged so the thresholds
-can be tuned against real albums.
+album_palette.py turns the cover into one colour per lamp:
+  Govee    = the cover's background (its outer edge); near off on black covers
+  globe    = the colour that stands out most against the Govee
+  mushroom = the strongest remaining colour, or white
+  ricepaper (matter_entity) stays OFF in Music while its wall dimmer is unsafe
+See album_palette.py for the rules and why. Brightness is the usual sun-curve
+target scaled per lamp by how light the cover is.
+
+The old colorgram scoring, saturation floors and invented "monochrome_hue"
+are gone: they painted whole rooms the colour of a 0.3% accent and gave
+black-and-white covers an amber that wasn't on them.
 
 TWO-TIER RESPONSIVENESS
 -----------------------
-INSTANT TIER (LAN, unmetered, ~200ms) fires on every track change.
-SETTLE TIER (Govee cloud, metered) only paints after settle_seconds of quiet,
-so skipping costs zero budget and delays cannot accumulate.
+INSTANT TIER (LAN + Matter, unmetered, ~200ms) fires on every track change and
+is now the whole of Music mode: one flat Govee colour plus both bulbs.
+SETTLE TIER (Govee cloud gradient, metered) is OFF by default
+(govee_gradient: false). With four lamps the room is the gradient. Set it to
+true to paint Govee colour -> globe colour down the lamp after settle_seconds.
 
 LAMP RENDERING
 --------------
-Equal RGB drive on RGBIC LEDs renders cool/blue, not neutral white, and a
-hard value floor turns dark maroons into bright reds. Both are handled in
-_for_lamp and _set_matter rather than in the extractor:
-  - Neutral colours on the whole lamp go out as colorTemperatureK over LAN,
-    using the real white LEDs.
-  - Neutral colours on segments (RGB only) get white_balance applied.
-  - Saturated colours keep their own lightness down to dark_floor.
+Equal RGB drive on RGBIC LEDs renders cool/blue, not neutral white, so whites
+go to the Govee as color_temp_kelvin (its real white LEDs). Home Assistant
+discards the darkness of an rgb colour for the IKEA bulbs, so every lamp gets
+a full-intensity colour plus a separate brightness_pct. Bulbs get xy_color.
 
 AMBIENT TRACKING
 ----------------
@@ -95,9 +94,10 @@ import uuid
 from collections import deque, OrderedDict
 from datetime import timedelta
 
-import colorgram
 import requests
 from PIL import Image
+
+import album_palette
 
 GOVEE_CONTROL_URL = "https://openapi.api.govee.com/router/api/v1/device/control"
 
@@ -213,34 +213,15 @@ class AppleTVColorSync(hass.Hass):
         # Set bands_per_tick to band_count for an instant snap.
         self.bands_per_tick = max(1, int(a.get("bands_per_tick", 1)))
 
-        # ---- Matter bulb rendering ----
-        # Saturation floor. This is what makes near-white structurally
-        # impossible: a colour at 0.55+ saturation cannot read as white no
-        # matter what the extractor picks. Only a genuinely monochrome album
-        # bypasses it.
-        # The bulb never renders white. Set true only to restore the old
-        # colour-temperature behaviour on monochrome albums.
-        self.matter_allow_white = bool(a.get("matter_allow_white", False))
-        # Below this saturation the artwork carries no usable hue, so
-        # monochrome_hue is substituted rather than amplifying grey noise.
-        self.hue_confidence_floor = float(a.get("hue_confidence_floor", 0.10))
-        # 0.0 red, 0.083 amber, 0.11 warm gold, 0.55 blue, 0.75 violet.
-        self.monochrome_hue = float(a.get("monochrome_hue", 0.075))
-        self.bulb_min_saturation = float(a.get("bulb_min_saturation", 0.60))
-        self.lamp_min_saturation = float(a.get("lamp_min_saturation", 0.50))
-        self.bulb_saturation_boost = float(a.get("bulb_saturation_boost", 1.0))
-        # Value modulates brightness WITHIN a band rather than scaling it from
-        # zero. floor=0.55 means the darkest album still lands at 55% of the
-        # ambient-driven target, not at 20% of it.
-        self.bulb_brightness_floor = float(a.get("bulb_brightness_floor", 0.55))
-        self.bulb_value_gamma = float(a.get("bulb_value_gamma", 1.0))
-        self.bulb_min_brightness = int(a.get("bulb_min_brightness", 20))
-        self.bulb_max_brightness = int(a.get("bulb_max_brightness", 100))
-        # An album counts as monochrome only if EVERY extracted colour is
-        # essentially grey. That is the sole route to white output.
-        self.album_achromatic_saturation = float(
-            a.get("album_achromatic_saturation", 0.12))
-        self.album_achromatic_max = float(a.get("album_achromatic_max", 0.20))
+        # ---- Music mode lamps ----
+        # The ricepaper lamp (matter_entity) stays off in Music while its wall
+        # dimmer is unsafe; the scenes and Off still use matter_entity.
+        self.mushroom_entity = a.get("mushroom_entity", "light.studio_mushroom_lamp")
+        self.globe_entity = a.get("globe_entity", "light.studio_globe_lamp")
+        self.fill_enabled = bool(a.get("fill_enabled", False))
+        self.govee_gradient = bool(a.get("govee_gradient", False))
+        self.lamp_transition = float(a.get("lamp_transition", 1.0))
+        self.white_kelvin = int(a.get("white_kelvin", 3200))
 
         # pacing
         self.tick_seconds = float(a.get("tick_seconds", 1.0))
@@ -248,39 +229,6 @@ class AppleTVColorSync(hass.Hass):
         self.settle_seconds = float(a.get("settle_seconds", 5.0))
         self.max_calls_per_min = int(a.get("max_calls_per_min", 60))
         self.fetch_timeout = float(a.get("fetch_timeout", 3.0))
-
-        # ---- colour selection (Vibrant-style additive scoring) ----
-        # Population is deliberately the weakest term. Raise weight_population
-        # toward 3.0 to favour the dominant colour, lower weight_saturation to
-        # accept duller colours.
-        self.extract_count = int(a.get("extract_count", 10))
-        self.weight_saturation = float(a.get("weight_saturation", 3.0))
-        self.weight_value = float(a.get("weight_value", 1.5))
-        self.weight_population = float(a.get("weight_population", 1.0))
-        self.target_saturation = float(a.get("target_saturation", 1.0))
-        self.target_value = float(a.get("target_value", 0.55))
-        # Colours below these cannot be primary or secondary at all.
-        self.min_primary_saturation = float(a.get("min_primary_saturation", 0.22))
-        self.min_primary_value = float(a.get("min_primary_value", 0.12))
-        self.partner_prefers_colour = bool(a.get("partner_prefers_colour", True))
-        self.partner_min_saturation = float(a.get("partner_min_saturation", 0.18))
-        self.delta_e_threshold = float(a.get("delta_e_threshold", 14.0))
-        self.min_hue_distance = float(a.get("min_hue_distance", 0.10))
-        self.secondary_min_ratio = float(a.get("secondary_min_ratio", 0.08))
-        self.debug_candidates = bool(a.get("debug_candidates", True))
-
-        # ---- lamp rendering ----
-        # Equal RGB drive is not neutral on these LEDs. Scale G and B down to
-        # pull near-neutral colours back to warm white. Raise the last value if
-        # whites look too orange, lower it if they still look blue.
-        wb = a.get("white_balance", [1.0, 0.78, 0.55])
-        self.white_balance = tuple(float(x) for x in wb)
-        self.neutral_saturation = float(a.get("neutral_saturation", 0.12))
-        self.white_kelvin = int(a.get("white_kelvin", 3200))
-        self.vibrancy_boost = float(a.get("vibrancy_boost", 1.10))
-        self.dark_floor = float(a.get("dark_floor", 0.18))
-        self.neutral_min_value = float(a.get("neutral_min_value", 0.22))
-        self.mono_falloff = float(a.get("mono_falloff", 0.35))
 
         # ---- modes ----
         self.mode_entity = a.get("mode_entity", "input_select.light_mode")
@@ -333,7 +281,8 @@ class AppleTVColorSync(hass.Hass):
 
         self._palette = None
         self._pending_palette = None
-        self._last_achromatic = False
+        self._plan = None              # album_palette plan for the current cover
+        self._plan_target = None       # brightness target it was last applied at
         self._generation = 0
         self._art_cache = OrderedDict()
 
@@ -524,6 +473,10 @@ class AppleTVColorSync(hass.Hass):
             self._active_scene = None
             self._pending_palette = None
             self._palette = None
+            self._plan = None
+            self._plan_target = None
+            if not self.fill_enabled:
+                self.call_service("light/turn_off", entity_id=self.matter_entity)
             with self._lock:
                 self._desired = None
                 self._sent = [None] * len(self._bands)
@@ -744,6 +697,8 @@ class AppleTVColorSync(hass.Hass):
             self._power_on = False
         self._pending_palette = None
         self._palette = None
+        self._plan = None
+        self._plan_target = None
         self._cancel_scene_refresh()
         self._active_scene = None
         self._scene_govee_bri = None
@@ -859,7 +814,7 @@ class AppleTVColorSync(hass.Hass):
                 self.log("Artwork arrived stale - discarded")
                 return
 
-            result = self._extract_palette(io.BytesIO(resp.content))
+            result = self._extract_plan(io.BytesIO(resp.content))
             if result is None:
                 return
 
@@ -884,41 +839,21 @@ class AppleTVColorSync(hass.Hass):
             self.log("Palette ready but mode is no longer Music - discarded")
             return
 
-        top_rgb, bottom_rgb, mode, achromatic = palette
-        self._last_achromatic = achromatic
-        tag = f"{mode}, cached" if cached_hit else mode
-        self.log(f"Palette [{tag}] primary=RGB{top_rgb} secondary=RGB{bottom_rgb}")
+        self._plan = palette
+        tag = "cached" if cached_hit else f"background: {palette['background']}"
+        target = self._target_brightness()
+        self.log(f"Cover [{tag}] -> " + " | ".join(
+            f"{role} {album_palette.describe(palette['lamps'][role], target)} "
+            f"({palette['lamps'][role]['why']})" for role in ("govee", "mushroom", "globe")))
+        self._apply_plan(palette, target, transition=self.lamp_transition)
 
-        # ---- INSTANT TIER ----
-        brightness = self._target_brightness()
-        self._set_matter(top_rgb, brightness, achromatic)
-
-        if self.govee_lan_entity:
-            # Whole-device write. Wipes segments deliberately - it seeds every
-            # segment with the primary so the first band needs no cloud call.
-            if achromatic:
-                # Neutral: drive the real white LEDs instead of faking white
-                # with equal RGB, which renders blue on this hardware.
-                self.call_service("light/turn_on",
-                                  entity_id=self.govee_lan_entity,
-                                  color_temp_kelvin=self.white_kelvin,
-                                  brightness_pct=brightness)
-                seeded = None      # segments no longer hold a known RGB
-            else:
-                self.call_service("light/turn_on",
-                                  entity_id=self.govee_lan_entity,
-                                  rgb_color=list(top_rgb),
-                                  brightness_pct=brightness)
-                seeded = top_rgb
-
-            with self._lock:
-                self._desired = None
-                self._sent = [seeded] * len(self._bands)
-                self._sent_brightness = brightness
-                self._power_on = True
-
-        # ---- SETTLE TIER ----
-        self._pending_palette = (top_rgb, bottom_rgb)
+        # ---- SETTLE TIER (optional cloud gradient) ----
+        if not self.govee_gradient:
+            return
+        g, gl = palette["lamps"]["govee"], palette["lamps"]["globe"]
+        if g["kind"] != "colour" or gl["kind"] != "colour":
+            return
+        self._pending_palette = (tuple(g["rgb"]), tuple(gl["rgb"]))
         if self._settle_handle:
             try:
                 self.cancel_timer(self._settle_handle)
@@ -927,69 +862,61 @@ class AppleTVColorSync(hass.Hass):
         self._settle_handle = self.run_in(self._commit_gradient,
                                           self.settle_seconds, gen=gen)
 
-    def _split_for_bulb(self, rgb, base_brightness, achromatic):
-        """Home Assistant converts rgb_color to hue/saturation for bulbs whose
-        native colour mode is hs or xy, DISCARDING the value component. So a
-        dark maroon and a bright red arrive identical, both rendered at
-        brightness_pct. Fix: send the colour at full value and carry the
-        darkness in brightness instead.
+    def _lamp_entities(self):
+        return {"govee": self.govee_lan_entity, "mushroom": self.mushroom_entity,
+                "globe": self.globe_entity}
 
-        Unless matter_allow_white is explicitly enabled, saturation is ALWAYS
-        floored - monochrome album or not. A colour at 0.6+ saturation cannot
-        read as white, so pale output is geometrically impossible rather than
-        threshold-dependent.
+    def _apply_plan(self, plan, target, transition=None, brightness_only=False):
+        """Send one plan to the three Music lamps.
+
+        Govee: rgb_color over LAN (it reports color_mode rgb, so RGB arrives
+        exactly as sent), or color_temp_kelvin for whites so the real white
+        LEDs are used - equal RGB renders blue on this lamp.
+        Bulbs: xy_color (smooth fades; hs flickers on big hue jumps) or
+        color_temp_kelvin. Brightness always travels separately, because HA
+        discards the darkness of an rgb colour for these bulbs.
         """
-        h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0,
-                                      rgb[2] / 255.0)
-
-        if achromatic and self.matter_allow_white:
-            pass  # legacy behaviour, off by default
-        else:
-            if s < self.hue_confidence_floor:
-                # Greyscale artwork carries no usable hue. Amplifying the
-                # rounding noise in a near-grey pixel gives an arbitrary
-                # colour, so use a deliberate one instead.
-                h = self.monochrome_hue
-            s = max(s, self.bulb_min_saturation)
-
-        s = min(1.0, s * self.bulb_saturation_boost)
-
-        nr, ng, nb = colorsys.hsv_to_rgb(h, s, 1.0)
-        full = (int(nr * 255), int(ng * 255), int(nb * 255))
-
-        floor = self.bulb_brightness_floor
-        factor = floor + (1.0 - floor) * (v ** self.bulb_value_gamma)
-        scaled = base_brightness * factor
-        brightness = int(round(max(self.bulb_min_brightness,
-                                   min(self.bulb_max_brightness, scaled))))
-        return full, brightness, v, s
-
-    def _set_matter(self, rgb, brightness, achromatic=False):
-        """The bulb is never white. There is no colour-temperature path here
-        at all unless matter_allow_white is turned on."""
-        if achromatic and self.matter_allow_white:
-            _, bri, _, _ = self._split_for_bulb(rgb, brightness, True)
+        self._plan_target = target
+        for role, entity in self._lamp_entities().items():
+            if not entity:
+                continue
+            lamp = plan["lamps"][role]
+            if lamp["kind"] == "off":
+                if not brightness_only:
+                    self.call_service("light/turn_off", entity_id=entity)
+                continue
+            data = {"entity_id": entity,
+                    "brightness_pct": album_palette.brightness(lamp, target)}
+            if not brightness_only:
+                if lamp["kind"] == "white":
+                    data["color_temp_kelvin"] = int(lamp["kelvin"])
+                elif role == "govee":
+                    data["rgb_color"] = list(lamp["rgb"])
+                else:
+                    data["xy_color"] = list(album_palette.hs_to_xy(*lamp["hs"]))
+            if transition and role != "govee":
+                data["transition"] = transition
             try:
-                self.call_service("light/turn_on", entity_id=self.matter_entity,
-                                  color_temp_kelvin=self.white_kelvin,
-                                  brightness_pct=bri, transition=1)
-            except Exception:
-                self.call_service("light/turn_on", entity_id=self.matter_entity,
-                                  color_temp_kelvin=self.white_kelvin,
-                                  brightness_pct=bri)
-            return
+                self.call_service("light/turn_on", **data)
+            except Exception as e:
+                self.log(f"{role} write failed: {e!r}", level="WARNING")
+        if self.govee_lan_entity and not brightness_only:
+            # The flat LAN write replaced every segment's colour.
+            with self._lock:
+                self._sent = [None] * len(self._bands)
+                self._sent_brightness = target
+                self._power_on = True
 
-        full, bri, v, s = self._split_for_bulb(rgb, brightness, achromatic)
-        note = " (greyscale album, fallback hue)" if achromatic else ""
-        self.log(f"Matter: RGB{rgb} -> RGB{full} at {bri}% "
-                 f"(value {v:.2f}, saturation {s:.2f}){note}")
-        try:
-            self.call_service("light/turn_on", entity_id=self.matter_entity,
-                              rgb_color=list(full), brightness_pct=bri,
-                              transition=1)
-        except Exception:
-            self.call_service("light/turn_on", entity_id=self.matter_entity,
-                              rgb_color=list(full), brightness_pct=bri)
+    def _track_brightness(self):
+        """Music mode brightness follows the room (sun curve / lux) between
+        tracks. Brightness only - never re-sends colour."""
+        if not self._plan or self._plan_target is None:
+            return
+        target = self._target_brightness()
+        if abs(target - self._plan_target) < self.brightness_deadband:
+            return
+        self.log(f"Music brightness target {self._plan_target}% -> {target}%")
+        self._apply_plan(self._plan, target, transition=3, brightness_only=True)
 
     def _commit_gradient(self, kwargs):
         self._settle_handle = None
@@ -1034,170 +961,16 @@ class AppleTVColorSync(hass.Hass):
         self.log(f"Gradient committed - {pending} of {n} bands need painting")
 
     # ------------------------------------------------------------------
-    # COLOUR EXTRACTION - Vibrant-style additive scoring
+    # COLOUR EXTRACTION - see album_palette.py
     # ------------------------------------------------------------------
-    def _score(self, s, v, pop, max_pop):
-        """Additive weighted score, the Android Palette / Vibrant.js approach.
-
-        The old multiplicative score had proportion as a first-class factor, so
-        a large dull region always beat a small vivid one - which is why muted
-        browns and beiges kept winning. Here population is deliberately the
-        WEAKEST term, and saturation the strongest, with a preference for
-        mid-lightness colours that actually render well on a lamp.
-        """
-        sat_term = 1.0 - abs(s - self.target_saturation)
-        lum_term = 1.0 - abs(v - self.target_value)
-        pop_term = (pop / max_pop) if max_pop > 0 else 0.0
-        return (self.weight_saturation * sat_term
-                + self.weight_value * lum_term
-                + self.weight_population * pop_term)
-
-    def _extract_palette(self, image_data):
+    def _extract_plan(self, image_data):
+        started = time.time()
         img = Image.open(image_data).convert("RGB")
-        img.thumbnail((120, 120), resample=Image.Resampling.LANCZOS)
-
-        raw = []
-        for c in colorgram.extract(img, self.extract_count):
-            r, g, b = c.rgb.r, c.rgb.g, c.rgb.b
-            h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
-            raw.append({"rgb": (r, g, b), "hue": h, "sat": s, "val": v,
-                        "proportion": c.proportion})
-
-        if not raw:
-            self.log("colorgram returned nothing", level="WARNING")
-            return None
-
-        max_pop = max(c["proportion"] for c in raw)
-        for c in raw:
-            c["score"] = self._score(c["sat"], c["val"], c["proportion"], max_pop)
-
-        # An album is monochrome only if the WHOLE palette is grey - a weighted
-        # mean below the threshold AND no single colour carrying real chroma.
-        # This is the only path to white output anywhere in the pipeline.
-        total_prop = sum(c["proportion"] for c in raw) or 1.0
-        mean_sat = sum(c["sat"] * c["proportion"] for c in raw) / total_prop
-        peak_sat = max(c["sat"] for c in raw)
-        achromatic = (mean_sat < self.album_achromatic_saturation
-                      and peak_sat < self.album_achromatic_max)
-        if achromatic:
-            self.log(f"Album is monochrome (mean sat {mean_sat:.3f}, "
-                     f"peak {peak_sat:.3f}) - white output permitted")
-
-        # Colours too grey to read as a colour on a lamp are excluded from
-        # being primary or secondary. They can still serve as a partner later.
-        vivid = [c for c in raw if c["sat"] >= self.min_primary_saturation
-                 and c["val"] >= self.min_primary_value]
-        neutrals = [c for c in raw if c not in vivid]
-
-        pool = vivid if vivid else raw
-        pool.sort(key=lambda x: x["score"], reverse=True)
-
-        primary = pool[0]
-        secondary = None
-
-        if self.debug_candidates:
-            self.log(f"--- {len(raw)} extracted, {len(vivid)} vivid enough | "
-                     f"primary=RGB{primary['rgb']} "
-                     f"sat={primary['sat']:.2f} val={primary['val']:.2f} "
-                     f"score={primary['score']:.3f} ---")
-            for c in neutrals:
-                self.log(f"  excluded RGB{c['rgb']} sat={c['sat']:.2f} "
-                         f"val={c['val']:.2f} (too neutral for primary)")
-
-        for i, cand in enumerate(pool[1:], 1):
-            dist = oklab_distance(primary["rgb"], cand["rgb"])
-            hue_dist = min(abs(primary["hue"] - cand["hue"]),
-                           1.0 - abs(primary["hue"] - cand["hue"]))
-            ratio = (cand["score"] / primary["score"]
-                     if primary["score"] > 0 else 0.0)
-
-            fails = []
-            if dist < self.delta_e_threshold:
-                fails.append(f"dE {dist:.1f}<{self.delta_e_threshold}")
-            if hue_dist < self.min_hue_distance:
-                fails.append(f"hue {hue_dist:.3f}<{self.min_hue_distance}")
-            if ratio < self.secondary_min_ratio:
-                fails.append(f"ratio {ratio:.3f}<{self.secondary_min_ratio}")
-
-            if self.debug_candidates:
-                verdict = "PASS" if not fails else "reject: " + ", ".join(fails)
-                self.log(f"  [{i}] RGB{cand['rgb']} sat={cand['sat']:.2f} "
-                         f"prop={cand['proportion']:.3f} score={cand['score']:.3f} "
-                         f"dE={dist:.1f} hue={hue_dist:.3f} ratio={ratio:.3f} "
-                         f"{verdict}")
-
-            if not fails and secondary is None:
-                secondary = cand
-                if not self.debug_candidates:
-                    break
-
-        top = self._for_lamp(primary["rgb"], achromatic)
-
-        if secondary is not None:
-            return (top, self._for_lamp(secondary["rgb"], achromatic),
-                    "dual", achromatic)
-
-        partner = self._luminance_partner(raw, primary["rgb"])
-        if partner is not None:
-            return (top, self._for_lamp(partner, achromatic),
-                    "primary+luminance", achromatic)
-
-        faded = self._darken(primary["rgb"], self.mono_falloff)
-        mode = "mono+falloff" if faded != primary["rgb"] else "flat"
-        return (top, self._for_lamp(faded, achromatic), mode, achromatic)
-
-    def _luminance_partner(self, scored, primary_rgb):
-        """Furthest extracted colour by brightness.
-
-        Prefers a partner that still carries some colour - the old version
-        ignored saturation entirely, which is how a white background kept
-        getting picked as the second colour on busy covers.
-        """
-        base = luminance(primary_rgb)
-
-        for require_colour in (True, False):
-            if require_colour and not self.partner_prefers_colour:
-                continue
-            best, best_gap = None, 0.0
-            for cand in scored:
-                if require_colour and cand["sat"] < self.partner_min_saturation:
-                    continue
-                gap = abs(luminance(cand["rgb"]) - base)
-                if gap > best_gap:
-                    best, best_gap = cand["rgb"], gap
-            if best is not None and best_gap >= 0.10:
-                return best
-        return None
-
-    def _darken(self, rgb, factor):
-        h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0,
-                                      rgb[2] / 255.0)
-        nr, ng, nb = colorsys.hsv_to_rgb(h, s, max(0.0, v * (1.0 - factor)))
-        return (int(nr * 255), int(ng * 255), int(nb * 255))
-
-    def _for_lamp(self, rgb, achromatic=False):
-        """Map an extracted colour to something this hardware renders honestly.
-
-        Unless the whole album is monochrome, saturation is floored so the
-        segments can never wash out toward white either.
-        """
-        h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0,
-                                      rgb[2] / 255.0)
-
-        if achromatic:
-            v = max(self.neutral_min_value, v)
-            level = v * 255.0
-            return (
-                min(255, int(level * self.white_balance[0])),
-                min(255, int(level * self.white_balance[1])),
-                min(255, int(level * self.white_balance[2])),
-            )
-
-        s = max(s, self.lamp_min_saturation)
-        s = min(1.0, s * self.vibrancy_boost)
-        v = max(self.dark_floor, v)
-        nr, ng, nb = colorsys.hsv_to_rgb(h, s, v)
-        return (int(nr * 255), int(ng * 255), int(nb * 255))
+        plan = album_palette.plan(img)
+        self.log(f"Cover analysed in {time.time() - started:.2f}s "
+                 f"(lightness {plan['mean_L']}, edge "
+                 + ", ".join(f"{k} {v:.0%}" for k, v in plan["edge"].items()) + ")")
+        return plan
 
     def _compute_bands(self):
         """Returns a list of (segments, t) where t is the 0..1 position down
@@ -1266,9 +1039,10 @@ class AppleTVColorSync(hass.Hass):
                 return
             if self._mode() != self.music_mode_value:
                 return
-            if self._desired is None:
-                return
             if self.get_state(self.media_entity) != "playing":
+                return
+            if self._desired is None:
+                self._track_brightness()
                 return
 
             if not self._power_on:
@@ -1317,12 +1091,9 @@ class AppleTVColorSync(hass.Hass):
                 elif self._budget_ok():
                     if self._send(CAP_BRIGHTNESS, target):
                         self._sent_brightness = target
-                # The bulb was previously only ever driven at palette time, so
-                # anything that changed it behind our back (HomeKit, the Home
-                # app, another automation) stuck until the next track.
-                if self._palette:
-                    self._set_matter(self._palette[0], target,
-                                     self._last_achromatic)
+                if self._plan:
+                    self._apply_plan(self._plan, target, transition=3,
+                                     brightness_only=True)
         except Exception as e:
             self.log(f"Dispatch error: {e}", level="WARNING")
         finally:

@@ -31,6 +31,9 @@ degrees, so the two don't move in lockstep within a lamp either.
 `mode_brightness_offset: {Afterglow: -8}` makes a mode dimmer (or brighter)
 by that many points, centre and floor together.
 
+`hands_off_modes: [Music]` - modes where another app owns the bulbs: hearth
+neither drives them nor switches them off (idle_action is skipped there).
+
 `off_entities: [light.x]` switches those lights off when an active mode starts,
 and again whenever something turns them back on while the mode is active.
 
@@ -126,6 +129,8 @@ class Hearth(hass.Hass):
         self.mode_entity = a.get("mode_entity", "input_select.light_mode")
         self.active_modes = list(a.get("active_modes", ["Warm"]))
         self.idle_action = str(a.get("idle_action", "off"))
+        # Modes where another app owns these bulbs (Music: appletv_colors.py).
+        self.hands_off_modes = [str(m) for m in (a.get("hands_off_modes") or [])]
         self.style = str(a.get("style", "fireplace"))
 
         # Global defaults; each bulb may override these.
@@ -275,6 +280,8 @@ class Hearth(hass.Hass):
                 # very first fade.
                 self.run_in(self._step, random.uniform(0.5, 4.0),
                             bulb=name, gen=gen, first=True)
+        elif self._mode() in self.hands_off_modes:
+            self.log(f"Hearth: {self._mode()} belongs to another app - hands off")
         elif self.idle_action == "off":
             for name, b in self.bulbs.items():
                 self._call(name, "turn_off", entity_id=b["entity"],
