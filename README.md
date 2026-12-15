@@ -3,14 +3,18 @@
 *Finnish for "at home".* A home that responds to what's happening in it, built on
 Home Assistant and AppDaemon.
 
-## What it does
+## What it does today
 
 - **Music mode** - Apple TV album art drives the room. A Matter bulb takes the
   dominant colour and a Govee RGBIC floor lamp shows a vertical gradient.
-- **Scenes** - Music, Natural, Warm and Off, switchable by Siri or the iPhone
-  Action Button, with brightness that follows the sun.
-- **Hearth** - in Warm mode two IKEA bulbs drift slowly and independently
-  between neighbouring warm colours, like firelight.
+- **Warm** - two IKEA bulbs breathe gently around chosen pastels, moving as a
+  pair: as one brightens and grows more vivid, the other fades.
+- **Afterglow** - a dimmer late-evening mode: deep orange floor lamp, one bulb
+  looping slowly through teal, blue, lavender and sage.
+- **Control** - iPhone Action Button and Siri cycle or pick modes directly.
+
+See [docs/lighting.md](docs/lighting.md) for how it works and
+[docs/roadmap.md](docs/roadmap.md) for what's next.
 
 ## Interesting parts
 
@@ -19,21 +23,21 @@ Home Assistant and AppDaemon.
   keeps a desired state and a sent state, reconciles them with a single
   non-blocking dispatcher and a token bucket, and only paints once track changes
   settle - so skipping songs costs nothing and delays never pile up.
-- **Measure, then fix.** The IKEA bulbs flashed and flickered at the start of a
-  hue/saturation fade but faded cleanly when sent CIE xy. `hearth.py` keeps
-  palettes in hue/saturation, because that's how people pick colours, and converts
-  to xy on the way out.
-- **Hardware quirks handled in one place.** Home Assistant drops the value of
-  `rgb_color` for hs/xy bulbs, equal RGB renders blue on RGBIC LEDs, and setting
-  a colour cancels a running Govee effect. Each workaround is documented next to
-  the code that needs it.
+- **Measure, then fix.** The IKEA bulbs flickered at the start of large
+  hue/saturation fades but faded cleanly in CIE xy; Home Assistant's `xy_color`
+  attribute turned out to be its own estimate, not what the bulb shows. Each
+  finding is recorded in the code next to the workaround.
+- **Two apps, one bulb.** A periodic scene refresh in one app kept switching on
+  a lamp the other app had turned off. Found by lining up timestamps in Home
+  Assistant's activity log, not by reading code.
 
 ## Layout
 
 ```
-appdaemon/apps/              AppDaemon apps and their apps.yaml
-homeassistant/packages/      Home Assistant helpers, scripts and automations
-ship.sh                      check, commit, deploy and push
+appdaemon/apps/<subsystem>/      AppDaemon code + its own .yaml config
+homeassistant/packages/          Home Assistant helpers, scripts, automations
+docs/                            one page per subsystem, plus the roadmap
+ship.sh / save.sh                deploy-and-commit / pull-from-HA-and-commit
 ```
 
 ## Stack
